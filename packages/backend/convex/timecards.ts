@@ -73,23 +73,40 @@ async function matchShift(
   return candidates[0] ?? null;
 }
 
+function recentTimeEvents(ctx: ReaderCtx, timecardId: Id<"timecards">) {
+  return ctx.db
+    .query("timeEvents")
+    .withIndex("by_timecardId", (q) => q.eq("timecardId", timecardId))
+    .order("desc")
+    .take(50);
+}
+
+function latestBreakStart(events: Doc<"timeEvents">[]) {
+  return events
+    .filter((event) => event.type === "start_break")
+    .sort((a, b) => b.occurredAt - a.occurredAt)[0];
+}
+
+function workedHoursFor(timecard: Doc<"timecards">, events: Doc<"timeEvents">[]) {
+  let end = timecard.clockOutAt ?? Date.now();
+  if (timecard.status === "on_break") {
+    // Settled breaks are already deducted. Work stops at the current break start.
+    const start = latestBreakStart(events);
+    if (start) end = Math.min(end, start.occurredAt);
+  }
+  return roundHours(hoursBetween(timecard.clockInAt, end, timecard.totalBreakMinutes));
+}
+
 async function timecardReadModel(ctx: ReaderCtx, timecard: Doc<"timecards">) {
   const employee = await ctx.db.get(timecard.employeeId);
   const location = await ctx.db.get(timecard.locationId);
   const shift = timecard.shiftId ? await ctx.db.get(timecard.shiftId) : null;
   const position = shift ? await ctx.db.get(shift.positionId) : null;
-  const events = await ctx.db
-    .query("timeEvents")
-    .withIndex("by_timecardId", (q) => q.eq("timecardId", timecard._id))
-    .take(50);
+  const events = await recentTimeEvents(ctx, timecard._id);
   const edits = await ctx.db
     .query("timecardEdits")
     .withIndex("by_timecardId", (q) => q.eq("timecardId", timecard._id))
     .take(20);
-  const workedHours =
-    timecard.clockOutAt !== undefined
-      ? roundHours(hoursBetween(timecard.clockInAt, timecard.clockOutAt, timecard.totalBreakMinutes))
-      : roundHours(hoursBetween(timecard.clockInAt, Date.now(), timecard.totalBreakMinutes));
   return {
     id: timecard._id,
     employeeId: timecard.employeeId,
@@ -107,7 +124,7 @@ async function timecardReadModel(ctx: ReaderCtx, timecard: Doc<"timecards">) {
     clockInAt: timecard.clockInAt,
     clockOutAt: timecard.clockOutAt ?? null,
     totalBreakMinutes: timecard.totalBreakMinutes,
-    workedHours,
+    workedHours: workedHoursFor(timecard, events),
     source: timecard.source,
     edited: edits.length > 0,
     events: events
@@ -193,10 +210,7 @@ export const getStationActivity = query({
         : employee?.defaultPositionId
           ? await ctx.db.get(employee.defaultPositionId)
           : null;
-      const events = await ctx.db
-        .query("timeEvents")
-        .withIndex("by_timecardId", (q) => q.eq("timecardId", timecard._id))
-        .take(50);
+      const events = await recentTimeEvents(ctx, timecard._id);
 
       rows.push({
         timecardId: timecard._id,
@@ -208,9 +222,7 @@ export const getStationActivity = query({
         clockInAt: timecard.clockInAt,
         clockOutAt: timecard.clockOutAt ?? null,
         totalBreakMinutes: timecard.totalBreakMinutes,
-        workedHours: roundHours(
-          hoursBetween(timecard.clockInAt, timecard.clockOutAt ?? Date.now(), timecard.totalBreakMinutes),
-        ),
+        workedHours: workedHoursFor(timecard, events),
       });
 
       for (const event of events) {
@@ -326,13 +338,8 @@ export const endBreak = mutation({
       throw new ConvexError({ code: "INVALID_STATUS", message: "Employee is not on break." });
     }
     const occurredAt = args.occurredAt ?? Date.now();
-    const events = await ctx.db
-      .query("timeEvents")
-      .withIndex("by_timecardId", (q) => q.eq("timecardId", timecard._id))
-      .take(50);
-    const lastBreakStart = events
-      .filter((event) => event.type === "start_break")
-      .sort((a, b) => b.occurredAt - a.occurredAt)[0];
+    const events = await recentTimeEvents(ctx, timecard._id);
+    const lastBreakStart = latestBreakStart(events);
     const addedBreakMinutes = lastBreakStart
       ? Math.max(0, Math.round((occurredAt - lastBreakStart.occurredAt) / (60 * 1000)))
       : 0;
@@ -363,13 +370,8 @@ export const clockOut = mutation({
     let totalBreakMinutes = timecard.totalBreakMinutes;
     const clockOutAt = args.occurredAt ?? Date.now();
     if (timecard.status === "on_break") {
-      const events = await ctx.db
-        .query("timeEvents")
-        .withIndex("by_timecardId", (q) => q.eq("timecardId", timecard._id))
-        .take(50);
-      const lastBreakStart = events
-        .filter((event) => event.type === "start_break")
-        .sort((a, b) => b.occurredAt - a.occurredAt)[0];
+      const events = await recentTimeEvents(ctx, timecard._id);
+      const lastBreakStart = latestBreakStart(events);
       if (lastBreakStart) {
         totalBreakMinutes += Math.max(0, Math.round((clockOutAt - lastBreakStart.occurredAt) / (60 * 1000)));
       }
